@@ -1,0 +1,69 @@
+/* PCC service worker: offline SHELL only.
+ * Never touches API calls, Gmail/CV/finance data, Drive media or tokens: it answers only same-origin GET requests
+ * for the app shell below. The session token lives in localStorage (page), never in a cache. A URL #fragment
+ * (the Google sign-in return) is never sent to a service worker.
+ * Bump SW_VERSION when this file's logic changes; the page polls for new frontend builds and asks before reloading. */
+'use strict';
+var SW_VERSION = '3';
+var CACHE = 'pcc-shell-v' + SW_VERSION;
+var SHELL = ['./', 'manifest.webmanifest', 'favicon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png'];
+var BASE = new URL('./', self.location).href;
+
+self.addEventListener('install', function (e) {
+  // No skipWaiting here: a new worker waits until the page confirms nothing is in flight.
+  e.waitUntil(caches.open(CACHE).then(function (c) {
+    return Promise.all(SHELL.map(function (u) { return fetch(new Request(u, { cache: 'reload', credentials: 'omit' })).then(function (r) { if (r.ok) return c.put(new URL(u, BASE).href, r); }); }));
+  }));
+});
+self.addEventListener('activate', function (e) {
+  e.waitUntil(caches.keys().then(function (ks) {
+    return Promise.all(ks.filter(function (k) { return k.indexOf('pcc-shell-') === 0 && k !== CACHE; }).map(function (k) { return caches.delete(k); }));
+  }).then(function () { return self.clients.claim(); }));
+});
+self.addEventListener('message', function (e) { if (e.data && e.data.type === 'SKIP_WAITING') self.skipWaiting(); });
+
+self.addEventListener('fetch', function (e) {
+  var req = e.request;
+  if (req.method !== 'GET') return;
+  var url = new URL(req.url);
+  if (url.origin !== self.location.origin || url.href.indexOf(BASE) !== 0) return;      // API, Drive, fonts: straight to the network
+  var key = url.href.slice(0, url.href.length - url.search.length - url.hash.length);
+  if (req.mode === 'navigate') {
+    var page = new URL('./', BASE).href;
+    // Ordinary opening of the app page: the saved shell at once, a fresh copy fetched behind it for the next opening (the page offers
+    // "Yenile" when the published build is newer). A reload always goes to the network first. The shell holds no personal data.
+    if (key === page && req.cache !== 'reload' && req.cache !== 'no-cache' && req.cache !== 'no-store') {
+      e.respondWith(caches.open(CACHE).then(function (c) { return c.match(page).then(function (hit) {
+        var net = fetch(page, { cache: 'no-cache', credentials: 'omit' }).then(function (r) { return r.ok ? c.put(page, r.clone()).then(function () { return r; }) : r; });
+        if (!hit) return net;
+        e.waitUntil(net.catch(function () { })); return hit;
+      }); }));
+      return;
+    }
+    e.respondWith(fetch(req, { cache: 'no-store' }).then(function (r) {
+      if (r.ok && (key === page || key === page + 'index.html')) { var copy = r.clone(); e.waitUntil(caches.open(CACHE).then(function (c) { return c.put(page, copy); })); }
+      return r;
+    }).catch(function () {
+      return caches.open(CACHE).then(function (c) { return c.match(page); }).then(function (r) { return r || new Response('PCC çevrimdışı ve önbellekte kabuk yok.', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }); });
+    }));
+    return;
+  }
+  if (SHELL.some(function (u) { return new URL(u, BASE).href === key; })) {             // static shell files: cache first
+    e.respondWith(caches.open(CACHE).then(function (c) { return c.match(key).then(function (r) { return r || fetch(req).then(function (n) { if (n.ok) c.put(key, n.clone()); return n; }); }); }));
+  }
+});
+
+/* ---------- Web Push (phase 2): payload = {c: category, n: count} only; text comes from fixed templates, never from the server ---------- */
+var PUSH_TXT = { career: ['Yeni kariyer fırsatı', 'fırsat'], recruiter: ['Yeni recruiter yanıtı', 'yanıt'], bds: ['Onay bekleyen içerik', 'içerik'], outreach: ['Yeni outreach yanıtı', 'yanıt'], failure: ['Otomasyon uyarısı', 'uyarı'], flight: ['Uçuş fiyatı düştü', 'fırsat'], briefing: ['Günlük brifing hazır', ''], command: ['Onay bekleyen komut', 'komut'], publish: ['Yayın başarısız', 'yayın'], test: ['Test bildirimi', ''] };
+self.addEventListener('push', function (e) {
+  var d = {}; try { d = e.data ? e.data.json() : {}; } catch (x) { d = {}; }
+  var c = PUSH_TXT[d.c] ? d.c : 'briefing', n = Math.max(0, Math.min(999, Number(d.n) || 0)), t = PUSH_TXT[c];
+  e.waitUntil(self.registration.showNotification('PCC', { body: d.r === 1 && c === 'failure' ? 'Otomasyon uyarısı giderildi' : t[0] + (n && t[1] ? ' · ' + n + ' ' + t[1] : ''), tag: 'pcc-' + c, renotify: true, icon: new URL('icons/icon-192.png', BASE).href, badge: new URL('favicon.svg', BASE).href, data: { c: c } }));
+});
+self.addEventListener('notificationclick', function (e) {
+  var c = (e.notification.data && e.notification.data.c) || 'briefing'; e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (list) {
+    for (var i = 0; i < list.length; i++) if (list[i].url.indexOf(BASE) === 0 && 'focus' in list[i]) { list[i].postMessage({ type: 'PUSH_ROUTE', c: c }); return list[i].focus(); }
+    return self.clients.openWindow(BASE + '#push=' + c);
+  }));
+});
